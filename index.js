@@ -113,7 +113,8 @@ const SBM_GERAL_COND={
 };
 // Onde a matriz do cliente diverge da validade padrão do código (VALIDADE_CERT), vale a do cliente
 const VALIDADE_CLIENTE={MODEC:{'CA-EBS':4*365}};
-const CLIENTES_VALIDOS=['SBM','MODEC'];
+const CLIENTES_VALIDOS=['SBM','MODEC','CHEC','AGUAS_AZUIS'];
+const NOME_CLIENTE={SBM:'SBM Offshore',MODEC:'MODEC Offshore',CHEC:'CHEC Dredging (SDC)',AGUAS_AZUIS:'Consórcio Águas Azuis — Projeto Fragatas Tamandaré'};
 const contextoCampanha={};
 // Siglas e apelidos → função da matriz (nome em inglês da planilha). t = texto livre; cs = sigla em MAIÚSCULAS (case-sensitive)
 const ALIAS_SBM={
@@ -173,10 +174,12 @@ function _norm(s){return (s||'').toString().toLowerCase().normalize('NFD').repla
 function clientePadrao(){const c=(process.env.CLIENTE_PADRAO||'').toUpperCase();return CLIENTES_VALIDOS.includes(c)?c:null;}
 function detectarCliente(texto){
   const t=_norm(texto);
-  const sbm=/\bsbm\b/.test(t), modec=/\bmodec\b/.test(t);
-  if(sbm&&!modec) return 'SBM';
-  if(modec&&!sbm) return 'MODEC';
-  return null;
+  const achados=[];
+  if(/\bsbm\b/.test(t)) achados.push('SBM');
+  if(/\bmodec\b/.test(t)) achados.push('MODEC');
+  if(/\b(chec|sdc|dredging)\b/.test(t)) achados.push('CHEC');
+  if(/\b(aguas azuis|fragatas?|tamandare)\b/.test(t)) achados.push('AGUAS_AZUIS');
+  return achados.length===1?achados[0]:null;
 }
 function detectarUnidade(texto){
   const t=' '+_norm(texto)+' ';
@@ -259,7 +262,7 @@ function atualizarContexto(conv,texto,telefone){
   }
   const cli=ctx.cliente||clientePadrao();
   if(ctx.func&&ctx.funcCli!==cli) ctx.func=null;
-  if(t&&!t.startsWith('[')&&cli){
+  if(t&&!t.startsWith('[')&&(cli==='SBM'||cli==='MODEC')){
     const f=detectarFuncao(t,cli);
     if(f&&(!ctx.func||/fun[cç][aã]o|vaga|sou |trabalho como|atuo como/i.test(t))){ctx.func=f;ctx.funcCli=cli;}
     else if(!f&&!ctx.func&&t.length>3) console.log('FUNCAO_NAO_IDENTIFICADA',cli,JSON.stringify(t.substring(0,120)));
@@ -344,10 +347,26 @@ function guiaMatriz(ctx){
 `;
   if(!cli){
     return `${base}
-CLIENTE DA VAGA NÃO IDENTIFICADO. Pergunte UMA vez, de forma natural: "Essa vaga é para qual empresa — SBM ou MODEC?". Até saber, cobre apenas o básico: CBSP + THUET + CA-EBS (eliminatórios).
+CLIENTE DA VAGA NÃO IDENTIFICADO. Pergunte UMA vez, de forma natural: "Essa vaga é para qual empresa/projeto — SBM, MODEC, CHEC Dredging ou Fragatas Tamandaré (Consórcio Águas Azuis)?". Até saber, cobre apenas o que é comum: CIR (caderneta) e os certificados que o candidato já tiver em mãos; não aplique a regra de nenhum cliente ainda.
 `;
   }
-  const origem=ctx.clienteF==='candidato'?`\n(O cliente "${cli}" foi deduzido do que o candidato escreveu — confirme UMA vez: "A vaga é da ${cli}, correto?")`:'';
+  const origem=ctx.clienteF==='candidato'?`\n(O cliente "${NOME_CLIENTE[cli]||cli}" foi deduzido do que o candidato escreveu — confirme UMA vez: "A vaga é do projeto ${NOME_CLIENTE[cli]||cli}, correto?")`:'';
+  if(cli==='CHEC'||cli==='AGUAS_AZUIS'){
+    return `MATRIZ DE TREINAMENTOS E CERTIFICAÇÕES — ${NOME_CLIENTE[cli]}${origem}
+A matriz é a MESMA para os dois projetos (CHEC Dredging/SDC e Consórcio Águas Azuis — Fragatas Tamandaré). Ela vale POR CATEGORIA, não por função. Identifique a categoria pela função do candidato (glossário acima):
+• OFICIAIS (CLC, CCB, 1ON, 2ON, OSM, 1OM, 2OM, CDM): OBRIGATÓRIOS = CIR, STCW e TBS1. DESEJÁVEIS = NRs, cursos 1034 e demais treinamentos da Marinha pertinentes à função.
+• COMANDANTES (CLC e CCB — oficiais em função de comando): além dos obrigatórios dos oficiais, é OBRIGATÓRIO FALAR INGLÊS. Verifique: pergunte o nível de inglês e, se possível, peça uma resposta curta em inglês (texto ou áudio). Sem inglês, não aprove para comandante.
+• GUARNIÇÃO (todos os demais tripulantes abaixo dos oficiais): OBRIGATÓRIO = CIR. DESEJÁVEIS = TBS1, NRs, cursos 1034 e demais treinamentos da Marinha pertinentes à função.
+REGRAS:
+- Só os itens OBRIGATÓRIOS eliminam. Itens DESEJÁVEIS nunca eliminam; registre quais o candidato tem e quais faltam.
+- As NRs NÃO são obrigatórias na seleção: a Hunters fornece esses treinamentos internamente (tranquilize o candidato).
+- Cursos 1034 (certificados no modelo DPC-1034): desejáveis para oficiais e guarnição, mas quanto mais o candidato tiver, melhor — incentive e anote todos.
+- É OBRIGATÓRIO o envio do currículo de todos os profissionais, junto com as certificações, para a equipe avaliar a experiência anterior. Peça o currículo (PDF ou foto) e NÃO gere a aprovação sem ele.
+- O inglês é requisito obrigatório apenas para comandantes, nos dois projetos.
+- Se não tiver certeza do que é o TBS1 apresentado em foto, registre o que está escrito no documento e deixe a equipe conferir; não invente a validade.
+- Nunca cite ao candidato o nome da planilha nem esta estrutura interna.
+`;
+  }
   if(cli==='SBM'){
     if(!reg){
       return `${base}
@@ -856,7 +875,7 @@ app.post('/claude',async(req,res)=>{
 });
 // ── Status ───────────────────────────────────────────────────────────────────
 app.get('/',(req,res)=>{
-  res.json({status:'Hunters Manpower Webhook ativo!',versao:'4.0.0',supabase:!!SUPA_URL});
+  res.json({status:'Hunters Manpower Webhook ativo!',versao:'4.1.0',supabase:!!SUPA_URL});
 });
 const PORT=process.env.PORT||3001;
-app.listen(PORT,()=>console.log(`Webhook v4.0.0 rodando na porta ${PORT}`));
+app.listen(PORT,()=>console.log(`Webhook v4.1.0 rodando na porta ${PORT}`));
