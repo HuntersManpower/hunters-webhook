@@ -1,6 +1,6 @@
 const express=require('express');
 const app=express();
-app.use(express.json({limit:'50mb'}));
+app.use(express.json({limit:'50mb',verify:(req,res,buf)=>{ if((req.originalUrl||'').startsWith('/lico')) req.rawBody=buf; }}));
 app.use((req,res,next)=>{
   res.header('Access-Control-Allow-Origin','*');
   res.header('Access-Control-Allow-Methods','GET,POST,OPTIONS');
@@ -729,24 +729,105 @@ async function processarMensagem(telefone, mensagemTexto, midiaBase64, midiaMime
   return resposta;
 }
 // ── Envio WhatsApp ───────────────────────────────────────────────────────────
-async function enviarWA(telefone,mensagem){
-  registrarEnvioMarina(telefone,mensagem);
+// MODO_WA = 'lico' (API do Lico / Meta oficial) ou 'evolution' (reserva).
+// Padrão: 'lico' se LICO_API_KEY existir; senão 'evolution'.
+const crypto=require('crypto');
+function MODO_WA(){return (process.env.MODO_WA||(process.env.LICO_API_KEY?'lico':'evolution')).toLowerCase();}
+const LICO_BASE=(process.env.LICO_BASE||'https://gsjwlqeinsbgedrhlnqb.supabase.co/functions/v1/externalwhatsapp-api').replace(/\/$/,'');
+function normTel(t){
+  let d=String(t||'').replace(/\D/g,'');
+  if(!d) return '';
+  if(d.length===10||d.length===11) d='55'+d; // DDD + número → adiciona o 55
+  return d;
+}
+const _sleep=ms=>new Promise(r=>setTimeout(r,ms));
+let _licoConn=null;
+async function licoConexaoId(){
+  if(process.env.LICO_CONNECTION_ID) return process.env.LICO_CONNECTION_ID;
+  if(_licoConn) return _licoConn;
   try{
-    console.log(`enviarWA → ${telefone}: "${mensagem.substring(0,120)}"`);
+    const r=await fetch(`${LICO_BASE}/connections`,{headers:{'Authorization':`Bearer ${process.env.LICO_API_KEY}`}});
+    const d=await r.json().catch(()=>null);
+    console.log('LICO_CONEXOES status',r.status,JSON.stringify(d).substring(0,500));
+    const lista=Array.isArray(d)?d:(d?.connections||d?.data||[]);
+    if(lista.length){
+      if(lista.length>1) console.warn('LICO: mais de uma conexão; usando a primeira. Defina LICO_CONNECTION_ID para escolher.');
+      _licoConn=lista[0].id||lista[0].connection_id||null;
+    }
+  }catch(e){console.error('LICO conexões:',e.message);}
+  return _licoConn;
+}
+// Envia texto pelo Lico. A mesma chave idempotente é reutilizada nas tentativas,
+// então nunca duplica; resultado "uncertain" nunca é reenviado.
+async function licoEnviar(telefone,texto,chaveBase,replyTo){
+  const to=normTel(telefone);
+  if(!to||!texto) return false;
+  const conn=await licoConexaoId();
+  if(!conn){console.error('LICO: sem connection_id — envio cancelado.');return false;}
+  const partes=[];
+  const t=String(texto);
+  for(let i=0;i<t.length;i+=4000) partes.push(t.substring(i,i+4000));
+  let ok=true;
+  for(let i=0;i<partes.length;i++){
+    const chave=(chaveBase||`marina-${to}-${Date.now()}-${Math.random().toString(36).slice(2,8)}`)+(partes.length>1?`-p${i+1}`:'');
+    const corpo={connection_id:conn,to,type:'text',text:partes[i],consent_confirmed:true};
+    if(replyTo&&i===0) corpo.reply_to=replyTo;
+    let enviado=false;
+    for(let tentativa=1;tentativa<=3&&!enviado;tentativa++){
+      try{
+        const r=await fetch(`${LICO_BASE}/messages`,{method:'POST',headers:{'Authorization':`Bearer ${process.env.LICO_API_KEY}`,'Content-Type':'application/json','Idempotency-Key':chave},body:JSON.stringify(corpo)});
+        const d=await r.json().catch(()=>null);
+        if(r.status===202||r.status===200){
+          console.log(`LICO_ENVIO OK → ${to} op=${d?.operation_id||'?'} estado=${d?.state||'?'} dup=${d?.duplicate}`);
+          enviado=true;
+        }else if(r.status===429||r.status>=500){
+          console.warn(`LICO_ENVIO ${r.status} (tentativa ${tentativa}) — repetindo com a mesma chave`);
+          await _sleep(1500*tentativa);
+        }else{
+          console.error(`LICO_ENVIO FALHOU status=${r.status}`,JSON.stringify(d).substring(0,400));
+          break;
+        }
+      }catch(e){
+        console.error(`LICO_ENVIO erro de rede (tentativa ${tentativa}):`,e.message);
+        await _sleep(1500*tentativa);
+      }
+    }
+    if(!enviado) ok=false;
+  }
+  return ok;
+}
+async function enviarWA(telefone,mensagem,opts){
+  opts=opts||{};
+  registrarEnvioMarina(telefone,mensagem);
+  console.log(`enviarWA[${MODO_WA()}] → ${telefone}: "${String(mensagem).substring(0,120)}"`);
+  if(MODO_WA()==='lico'){
+    await licoEnviar(telefone,mensagem,opts.chave,opts.replyTo);
+    return;
+  }
+  try{
     const r=await fetch(`${process.env.EVO_URL}/message/sendText/${process.env.EVO_INSTANCE}`,{method:'POST',headers:{'Content-Type':'application/json','apikey':process.env.EVO_KEY},body:JSON.stringify({number:telefone,text:mensagem})});
     const d=await r.json().catch(()=>null);
     if(!r.ok){console.error('enviarWA FALHOU — status:',r.status,'resposta:',JSON.stringify(d).substring(0,400));}
     else{console.log('enviarWA OK — status:',r.status);}
   }catch(e){console.error('Erro WA:',e.message);}
 }
+// Aviso de candidato aprovado: no modo Lico vai para NOTIFICA_TELEFONES (números individuais);
+// no modo Evolution continua indo para o grupo GRUPO_ID.
 async function enviarAprovadoParaGrupo(dadosBrutos,telefoneCandidato){
-  if(!process.env.GRUPO_ID){console.error('GRUPO_ID não configurado.');return;}
   if(telefoneCandidato&&aprovadosEnviados[telefoneCandidato]){return;}
   if(telefoneCandidato) aprovadosEnviados[telefoneCandidato]=true;
   const campos={};
   dadosBrutos.split('|').forEach(p=>{const i=p.indexOf('=');if(i>0){campos[p.slice(0,i).trim().toLowerCase()]=p.slice(i+1).trim();}});
   const telefone=telefoneCandidato||campos.telefone||'—';
   const resumo=`🚢 *NOVO CANDIDATO APROVADO*\n\nNome: ${campos.nome||'—'}\nTelefone: ${telefone}\nFunção: ${campos.funcao||'—'}\nCertificados: ${campos.certificados||'—'}\nExperiência: ${campos.experiencia||'—'}\nDisponibilidade: ${campos.disponibilidade||'—'}`;
+  if(MODO_WA()==='lico'){
+    const dest=(process.env.NOTIFICA_TELEFONES||'').split(/[,;\s]+/).map(normTel).filter(Boolean);
+    if(!dest.length){console.error('NOTIFICA_TELEFONES não configurado — aprovação ficou só no Supabase/app.');return;}
+    for(const d of dest) await licoEnviar(d,resumo,`aprov-${telefone}-${d}`,null);
+    console.log(`Aprovado avisado a ${dest.length} número(s): ${campos.nome||telefone}`);
+    return;
+  }
+  if(!process.env.GRUPO_ID){console.error('GRUPO_ID não configurado.');return;}
   try{
     await fetch(`${process.env.EVO_URL}/message/sendText/${process.env.EVO_INSTANCE}`,{method:'POST',headers:{'Content-Type':'application/json','apikey':process.env.EVO_KEY},body:JSON.stringify({number:process.env.GRUPO_ID,text:resumo})});
     console.log(`Aprovado enviado ao grupo: ${campos.nome||telefone}`);
@@ -845,6 +926,130 @@ app.post('/webhook',(req,res)=>{
     }catch(e){console.error('Erro webhook:',e);}
   });
 });
+// ── Webhook Lico (API oficial Meta via Lico) ─────────────────────────────────
+// Eventos assinados (HMAC-SHA256). Resposta 2xx rápida; a IA roda depois.
+const licoVistos=new Map();
+function licoJaVisto(id){
+  const agora=Date.now();
+  for(const [k,v] of licoVistos){ if(agora-v>24*3600*1000) licoVistos.delete(k); }
+  if(licoVistos.has(id)) return true;
+  licoVistos.set(id,agora);
+  return false;
+}
+const filasLico={};
+function naFila(chave,fn){
+  const ant=filasLico[chave]||Promise.resolve();
+  const p=ant.catch(()=>{}).then(fn);
+  filasLico[chave]=p;
+  p.finally(()=>{ if(filasLico[chave]===p) delete filasLico[chave]; }).catch(()=>{});
+  return p;
+}
+function licoVerificar(req){
+  const key=process.env.LICO_SIGNING_KEY||'';
+  if(!key) return {ok:false,codigo:503,motivo:'LICO_SIGNING_KEY ausente'};
+  const raw=req.rawBody;
+  if(!raw) return {ok:false,codigo:400,motivo:'corpo bruto ausente'};
+  const ts=req.headers['x-lico-timestamp']||'';
+  const delivery=req.headers['x-lico-delivery']||'';
+  const sig=req.headers['x-lico-signature']||'';
+  if(!/^\d{10}$/.test(ts)) return {ok:false,codigo:401,motivo:'timestamp inválido'};
+  if(Math.abs(Date.now()/1000-Number(ts))>300) return {ok:false,codigo:401,motivo:'timestamp fora da janela de 300s'};
+  if(!/^sha256=[0-9a-f]{64}$/i.test(sig)) return {ok:false,codigo:401,motivo:'assinatura em formato inválido'};
+  const esperado=crypto.createHmac('sha256',key).update(ts+'.'+delivery+'.').update(raw).digest();
+  const recebido=Buffer.from(sig.slice(7),'hex');
+  if(recebido.length!==esperado.length||!crypto.timingSafeEqual(esperado,recebido)) return {ok:false,codigo:401,motivo:'assinatura não confere'};
+  return {ok:true};
+}
+function textoTemplateLico(t){
+  if(!t) return '';
+  if(typeof t==='string') return t;
+  return t.text||t.body||t.rendered||t.content||JSON.stringify(t);
+}
+function textoEstruturadoLico(s){
+  if(!s) return '';
+  if(typeof s==='string') return s;
+  return s.text||s.title||s.reply_title||s.button_text||s.id||'';
+}
+async function licoBaixarMidia(eventId,tipo){
+  const esperas=[0,2000,4000,8000,15000,20000];
+  for(let i=0;i<esperas.length;i++){
+    if(esperas[i]) await _sleep(esperas[i]);
+    try{
+      const r=await fetch(`${LICO_BASE}/media?event=${encodeURIComponent(eventId)}`,{headers:{'Authorization':`Bearer ${process.env.LICO_API_KEY}`}});
+      if(r.status===425){console.log(`LICO_MIDIA ainda indisponível (tentativa ${i+1})`);continue;}
+      if(!r.ok){console.error('LICO_MIDIA status',r.status);return null;}
+      const buf=Buffer.from(await r.arrayBuffer());
+      let mime=(r.headers.get('content-type')||'').split(';')[0].trim().toLowerCase();
+      const prefixo=tipo==='audio'?'audio/':tipo==='image'?'image/':'';
+      if(!mime||mime==='application/octet-stream'||(prefixo&&!mime.startsWith(prefixo))){
+        mime=tipo==='audio'?'audio/ogg':tipo==='image'?'image/jpeg':'application/pdf';
+      }
+      console.log(`LICO_MIDIA OK ${tipo} ${mime} ${buf.length} bytes`);
+      return {base64:buf.toString('base64'),mime};
+    }catch(e){console.error('LICO_MIDIA erro:',e.message);}
+  }
+  return null;
+}
+async function processarEventoLico(ev,eventId){
+  const tipoEv=ev.type||'';
+  if(tipoEv==='integration.test'){console.log('LICO_TESTE recebido e validado — sem resposta no WhatsApp (correto).');return;}
+  const m=ev.message||{};
+  const numeroMarina=(process.env.NUMERO_MARINA||'').replace(/\D/g,'');
+  // Mensagens enviadas (disparos/humano): servem só de contexto de campanha
+  if(tipoEv==='message.sent'){
+    const dest=String(m.to||'').replace(/\D/g,'');
+    if(!dest) return;
+    if(m.origin==='integration') return; // envio feito pela própria Marina
+    if(m.integration_id&&process.env.LICO_INTEGRATION_ID&&m.integration_id===process.env.LICO_INTEGRATION_ID) return;
+    const t=m.text||textoTemplateLico(m.template);
+    if(t&&!foiEnviadoPorMarina(dest,t)) registrarContextoCampanha(dest,t);
+    return;
+  }
+  if(tipoEv!=='message.received'){console.log('LICO_IGNORADO',tipoEv);return;}
+  if(m.direction&&m.direction!=='inbound') return;
+  if(m.origin&&m.origin!=='customer') return;
+  const telefone=String(m.from||'').replace(/\D/g,'');
+  if(!telefone){console.log('LICO sem telefone');return;}
+  if(telefone===numeroMarina){console.log('MARINA_SELF');return;}
+  let seq=0;
+  const enviar=(txt)=>enviarWA(telefone,txt,{chave:`marina-${eventId}-${++seq}`,replyTo:m.provider_id||null});
+  await naFila(telefone,async()=>{
+    const tm=m.type||'';
+    let texto='',midiaBase64=null,midiaMime=null;
+    if(tm==='audio'||tm==='image'||tm==='document'){
+      const midia=await licoBaixarMidia(eventId,tm);
+      if(!midia){
+        if(tm==='audio') await enviar('Recebi seu áudio, mas não consegui processá-lo agora. Pode tentar reenviar ou escrever a mensagem em texto, por favor? 🙏');
+        else if(tm==='image') await enviar('Recebi sua imagem, mas não consegui processá-la agora. Pode tentar reenviar, por favor? 🙏');
+        else await enviar('Recebi seu documento! 📄 Para garantir a leitura correta, pode me enviar também como *foto* ou *imagem*? Fica mais fácil de visualizar os dados. 😊');
+        return;
+      }
+      midiaBase64=midia.base64;midiaMime=midia.mime;
+    }else{
+      texto=m.text||textoEstruturadoLico(m.structured)||'';
+      if(!texto){console.log('LICO tipo sem texto, ignorado:',tm);return;}
+    }
+    console.log(`Mensagem de ${telefone}: ${texto||'['+tm+']'}`);
+    const resposta=await processarMensagem(telefone,texto,midiaBase64,midiaMime);
+    console.log('processarMensagem retornou:',resposta?`"${resposta.substring(0,150)}"`:'(vazio/null — nada será enviado)');
+    if(resposta) await enviar(resposta);
+  });
+}
+app.post('/lico',(req,res)=>{
+  const v=licoVerificar(req);
+  if(!v.ok){console.error('LICO_REJEITADO:',v.motivo);return res.status(v.codigo).json({erro:v.motivo});}
+  res.status(200).json({ok:true});
+  setImmediate(async()=>{
+    try{
+      const ev=req.body||{};
+      const eventId=req.headers['x-lico-event']||ev.id||'';
+      if(process.env.LICO_DEBUG!=='0') console.log('LICO_PAYLOAD:',JSON.stringify(ev).substring(0,700));
+      if(!eventId){console.log('LICO sem id de evento');return;}
+      if(licoJaVisto(eventId)){console.log('LICO_DUPLICADO',eventId);return;}
+      await processarEventoLico(ev,eventId);
+    }catch(e){console.error('Erro /lico:',e);}
+  });
+});
 // ── Endpoint de consulta para o app ─────────────────────────────────────────
 app.get('/candidatos', async(req,res)=>{
   const senha=req.headers['x-app-senha']||req.query.senha;
@@ -875,7 +1080,7 @@ app.post('/claude',async(req,res)=>{
 });
 // ── Status ───────────────────────────────────────────────────────────────────
 app.get('/',(req,res)=>{
-  res.json({status:'Hunters Manpower Webhook ativo!',versao:'4.1.0',supabase:!!SUPA_URL});
+  res.json({status:'Hunters Manpower Webhook ativo!',versao:'4.2.0',modo_wa:MODO_WA(),lico:!!process.env.LICO_API_KEY&&!!process.env.LICO_SIGNING_KEY,supabase:!!SUPA_URL});
 });
 const PORT=process.env.PORT||3001;
-app.listen(PORT,()=>console.log(`Webhook v4.1.0 rodando na porta ${PORT}`));
+app.listen(PORT,()=>console.log(`Webhook v4.2.0 rodando na porta ${PORT}`));
